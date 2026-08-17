@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>水凝胶柔性传感器实时监测系统</title>
+    <!-- 引入开源的图表绘制库 Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f4f7f6;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .container {
+            width: 100%;
+            max-width: 800px;
+            background: white;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+        }
+        .header {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        h1 { color: #2c3e50; font-size: 24px; margin-bottom: 5px; }
+        p.subtitle { color: #7f8c8d; font-size: 14px; margin-top: 0; }
+        
+        .control-panel {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: #eef2f5;
+            padding: 15px 20px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+        button {
+            background-color: #3498db;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            font-size: 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+        button:hover { background-color: #2980b9; }
+        button:disabled { background-color: #bdc3c7; cursor: not-allowed; }
+        
+        .data-display {
+            text-align: right;
+        }
+        .data-label { color: #7f8c8d; font-size: 14px; }
+        .data-value {
+            font-size: 32px;
+            font-weight: bold;
+            color: #e74c3c;
+            font-family: monospace;
+        }
+        .chart-container {
+            position: relative;
+            height: 400px;
+            width: 100%;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <div class="header">
+            <h1>水凝胶柔性传感器监测台</h1>
+            <p class="subtitle">基于 Web Bluetooth API 与 ESP32 通信</p>
+        </div>
+
+        <div class="control-panel">
+            <div>
+                <button id="connectBtn">连接传感器</button>
+                <button id="disconnectBtn" disabled>断开连接</button>
+            </div>
+            <div class="data-display">
+                <div class="data-label">实时电阻 (R)</div>
+                <div class="data-value" id="resistanceValue">-- Ω</div>
+            </div>
+        </div>
+
+        <div class="chart-container">
+            <canvas id="realtimeChart"></canvas>
+        </div>
+    </div>
+
+    <script>
+        // --- 1. 配置蓝牙参数 (必须与 ESP32 代码一致) ---
+        const SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+        const CHARACTERISTIC_UUID = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+
+        // --- 2. 初始化图表 (Chart.js) ---
+        const ctx = document.getElementById('realtimeChart').getContext('2d');
+        const maxDataPoints = 50; // 图表最多显示50个点
+        
+        const chart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: Array(maxDataPoints).fill(''), // 初始X轴为空
+                datasets: [{
+                    label: '传感器阻值 (Ω)',
+                    data: Array(maxDataPoints).fill(null), // 初始Y轴数据为空
+                    borderColor: '#e74c3c',
+                    backgroundColor: 'rgba(231, 76, 60, 0.1)',
+                    borderWidth: 2,
+                    pointRadius: 0, // 隐藏数据点，让折线更平滑
+                    fill: true,
+                    tension: 0.4 // 曲线平滑度
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                animation: false, // 关闭动画提升实时渲染性能
+                scales: {
+                    y: {
+                        beginAtZero: false,
+                        title: { display: true, text: '电阻 (Ohm)' }
+                    },
+                    x: {
+                        title: { display: true, text: '时间' },
+                        grid: { display: false }
+                    }
+                }
+            }
+        });
+
+        // --- 3. 蓝牙连接逻辑 ---
+        let bluetoothDevice;
+        let characteristic;
+
+        const connectBtn = document.getElementById('connectBtn');
+        const disconnectBtn = document.getElementById('disconnectBtn');
+        const valueDisplay = document.getElementById('resistanceValue');
+
+        // 点击连接按钮
+        connectBtn.addEventListener('click', async () => {
+            try {
+                console.log('请求蓝牙设备...');
+                // 唤起浏览器自带的蓝牙搜索窗口
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    filters: [{ name: 'Hydrogel_Sensor' }], // 过滤出你的ESP32名字
+                    optionalServices: [SERVICE_UUID]        // 声明要用的服务
+                });
+
+                console.log('连接到 GATT 服务器...');
+                const server = await bluetoothDevice.gatt.connect();
+
+                console.log('获取服务...');
+                const service = await server.getPrimaryService(SERVICE_UUID);
+
+                console.log('获取特征值...');
+                characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+                console.log('开启通知接收数据...');
+                await characteristic.startNotifications();
+                
+                // 监听 ESP32 发来的数据
+                characteristic.addEventListener('characteristicvaluechanged', handleData);
+                
+                // 监听设备断开事件
+                bluetoothDevice.addEventListener('gattserverdisconnected', onDisconnected);
+
+                // 更新按钮状态
+                connectBtn.disabled = true;
+                disconnectBtn.disabled = false;
+                valueDisplay.style.color = '#27ae60'; // 连接成功变绿
+                
+            } catch (error) {
+                console.error('蓝牙连接失败:', error);
+                alert('连接失败或被取消，请确保设备已开启且距离较近。报错信息: ' + error);
+            }
+        });
+
+        // 点击断开按钮
+        disconnectBtn.addEventListener('click', () => {
+            if (bluetoothDevice && bluetoothDevice.gatt.connected) {
+                bluetoothDevice.gatt.disconnect();
+            }
+        });
+
+        // 断开连接后的处理
+        function onDisconnected() {
+            console.log('设备已断开');
+            connectBtn.disabled = false;
+            disconnectBtn.disabled = true;
+            valueDisplay.style.color = '#e74c3c';
+            valueDisplay.innerText = '-- Ω';
+        }
+
+        // --- 4. 处理接收到的数据并更新图表 ---
+        const decoder = new TextDecoder('utf-8'); // 用于把字节转成字符串
+        let timeCounter = 0;
+
+        function handleData(event) {
+            // 1. 将接收到的字节数据解码为文本 (就像你在串口看到的那样)
+            const value = event.target.value;
+            const textData = decoder.decode(value);
+            
+            // 2. 将文本转为数字
+            const resistance = parseFloat(textData);
+            
+            if (!isNaN(resistance)) {
+                // 3. 更新页面上的数字显示
+                valueDisplay.innerText = resistance.toFixed(1) + ' Ω';
+
+                // 4. 更新图表数据
+                const dataArray = chart.data.datasets[0].data;
+                const labelsArray = chart.data.labels;
+
+                // 移除最老的数据，加入新数据
+                dataArray.shift();
+                dataArray.push(resistance);
+                
+                labelsArray.shift();
+                labelsArray.push(timeCounter++); 
+
+                // 刷新图表
+                chart.update();
+            }
+        }
+    </script>
+</body>
+</html>
